@@ -1034,6 +1034,10 @@ int auxlab2RepaintHandle(void* userdata, std::uint64_t handleId, std::string& er
   return window->repaintGraphicsHandle(handleId, errstr) ? 1 : 0;
 }
 
+int auxlab2StartCallback(void* owner, uint64_t id, AuxObj obj, const auxPlaybackCallbackSpec& spec, std::string& err) {
+  return static_cast<MainWindow*>(owner)->startPlaybackHandle(id, obj, 1, false, err, &spec);
+}
+
 int auxlab2StartPlayback(void* userdata,
                          std::uint64_t handleId,
                          AuxObj obj,
@@ -1132,7 +1136,8 @@ MainWindow::MainWindow() : backendDispatcher_(std::make_unique<WindowBackendDisp
     playbackBackend.record = &WindowBackendHook<auxlab2RecordAudio>::call;
     playbackBackend.record_async_start = &WindowBackendHook<auxlab2StartAsyncRecord>::call;
     playbackBackend.record_async_control = &WindowBackendHook<auxlab2ControlAsyncRecord>::call;
-    if (!engine_.installPlaybackBackend(playbackBackend, &WindowBackendHook<auxlab2StartStream>::call, err)) {
+    if (!engine_.installPlaybackBackend(playbackBackend, &WindowBackendHook<auxlab2StartStream>::call,
+                                        &WindowBackendHook<auxlab2StartCallback>::call, err)) {
       QMessageBox::warning(this, "AUX Playback", QString::fromStdString(err));
     }
   }
@@ -5518,7 +5523,7 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
                                      AuxObj obj,
                                      int repeatCount,
                                      bool reuseExistingHandle,
-                                     std::string& err) {
+                                     std::string& err, const auxPlaybackCallbackSpec* callback) {
   if (!obj || repeatCount < 1) {
     err = "play() requires an audio object and a positive repeat count.";
     return false;
@@ -5577,6 +5582,10 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
       return false;
     }
     PlaybackSession& session = it->second;
+    if (session.callback) {
+      err = "Cannot queue audio on a callback playback handle.";
+      return false;
+    }
     if (stream || dynamic_cast<ProgressivePlaybackDevice*>(session.buffer)) {
       err = "Queueing another signal on progressive playback is unsupported.";
       return false;
@@ -5655,8 +5664,20 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
     session.buffer = buffer;
   }
 
+  if (callback) {
+    session.callback = std::make_shared<PlaybackCallback>();
+    session.callback->spec = *callback;
+    auto* timer = new QTimer(session.buffer);
+    timer->setTimerType(Qt::PreciseTimer);
+    timer->setInterval(callback->interval_ms);
+    connect(timer, &QTimer::timeout, this, [this, handleId] { playbackTick(handleId); });
+    session.callback->timer = timer;
+  }
   playbackSessions_[handleId] = std::move(session);
-  if (stream) {
+  if (callback) {
+    // Run setup after play() returns and the caller has bound the handle.
+    QTimer::singleShot(0, this, [this, handleId] { playbackTick(handleId); });
+  } else if (stream) {
     // Bind the handle before opening the hardware. The first Core Audio
     // device open can take appreciably longer than a normal buffer pull.
     QTimer::singleShot(0, this, [this, handleId] {
@@ -5674,6 +5695,108 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
                                       {"repeat_left", static_cast<double>(std::max(0, static_cast<int>(playbackSessions_[handleId].segmentEndFrames.size()) - 1))},
                                       {"prog", 0.0}});
   return true;
+}
+
+bool MainWindow::deliverPlaybackCallback(const PlaybackSession& session, int position, bool done) {
+  const auto cb = session.callback;
+  const auto id = session.handleId;
+  auxPlaybackCallbackPayload input;
+  input.sample_rate = session.sampleRate;
+  input.num_channels = session.channelCount;
+  input.callback_index = cb->index++;
+  input.position = position;
+  input.total = session.totalFrames;
+  input.done = done;
+  // Setup receives the timeline. Subsequent calls partition the actual PCM
+  // consumed by the device, even if the GUI misses a timer deadline.
+  const int end = input.callback_index == 0 ? input.total : position;
+  const auto* pcm = reinterpret_cast<const qint16*>(session.pcmData.constData());
+  input.interleaved.reserve((end - cb->position) * input.num_channels);
+  for (int i = cb->position * input.num_channels; i < end * input.num_channels; ++i) {
+    input.interleaved.push_back(pcm[i] / 32768.0);
+  }
+  cb->position = position;
+  std::map<uint64_t, AuxObj> graphics;
+  std::string message;
+  const bool ok = engine_.invokePlaybackCallback(id, cb->spec, input, graphics, message);
+  if (!ok || !message.empty()) {
+    const QString prefix = ok ? QString() : QStringLiteral("Playback callback error in ");
+    commandBox_->appendAsyncOutput(prefix + QString::fromStdString(cb->spec.name + ": " + message));
+  }
+  if (!ok) return false;
+
+  QSet<SignalGraphWindow*> changed;
+  for (const auto& [handle, obj] : graphics) {
+    auto* owner = graphWindowForHandle(handle);
+    if (!owner) continue;
+    auto member = [object = obj](const char* key) {
+      return numericVectorFromAuxObj(aux_get_struct_member(object, key));
+    };
+    auto limits = [&](const char* key) {
+      auto v = member(key);
+      if (v && (v->size() != 2 || !std::isfinite(v->back() - v->front()) || v->back() <= v->front())) {
+        v.reset();
+      }
+      return v;
+    };
+    auto& model = owner->graphicsModelMutable();
+    if (auto* axes = model.axesByIdMutable(handle)) {
+      if (auto v = member("pos"); v && v->size() == 4 && (*v)[2] > 0 && (*v)[3] > 0 &&
+          std::all_of(v->begin(), v->end(), [](double x) { return x >= 0 && x <= 1; })) {
+        axes->common.pos = {(*v)[0], (*v)[1], (*v)[2], (*v)[3]};
+      }
+      if (auto v = limits("xlim")) owner->setAxesXLim(handle, {v->front(), v->back()});
+      if (auto v = limits("ylim")) owner->setAxesYLim(handle, {v->front(), v->back()});
+      if (auto v = member("selrange"); v && v->size() == 2) {
+        owner->setSelectedRange(handle, v->front(), v->back());
+      } else if (auto range = aux_get_struct_member(obj, "selrange"); range && !aux_vector_length(range)) {
+        owner->clearSelectedRange(handle);
+      }
+    } else if (auto* line = model.lineByIdMutable(handle)) {
+      auto x = member("xdata");
+      auto y = member("ydata");
+      if ((x ? x->size() : line->xdata.size()) != (y ? y->size() : line->ydata.size())) {
+        commandBox_->appendAsyncOutput("Playback callback line coordinates have different lengths.");
+        return false;
+      }
+      if (x) line->xdata = std::move(*x);
+      if (y) line->ydata = std::move(*y);
+      if (auto v = member("drawallsamples"); v && v->size() == 1) line->drawAllSamples = v->front() != 0;
+      if (auto v = member("color"); v && v->size() == 3 &&
+          std::all_of(v->begin(), v->end(), [](double x) { return x >= 0 && x <= 1; })) {
+        line->common.color = QColor::fromRgbF((*v)[0], (*v)[1], (*v)[2]);
+      }
+    }
+    changed.insert(owner);
+  }
+  for (auto* owner : changed) owner->refreshGraphics();
+  return true;
+}
+
+void MainWindow::playbackTick(std::uint64_t id) {
+  auto it = playbackSessions_.find(id);
+  if (it == playbackSessions_.end() || it->second.paused) return;
+  auto& session = it->second;
+  auto cb = session.callback;
+  const int position = session.sink
+      ? std::clamp<int>(session.sink->processedUSecs() * session.sampleRate / 1000000, cb->position, session.totalFrames)
+      : 0;
+  if (!cb->timer->isActive()) cb->timer->start();
+  if (!cb->index || (position > cb->position && position < session.totalFrames)) {
+    const bool ok = deliverPlaybackCallback(session, position, false);
+    // The UDF can itself stop playback.
+    it = playbackSessions_.find(id);
+    if (it == playbackSessions_.end()) return;
+    if (!ok) {
+      std::string error;
+      controlPlaybackHandle(id, auxPlaybackCommand::AUX_PLAYBACK_STOP, error);
+      return;
+    }
+    if (it->second.paused) return;
+    if (!it->second.sink) openPlaybackSink(it->second);
+    engine_.updateRuntimeHandleMembers(id, {{"prog", 100.0 * position / it->second.totalFrames}});
+    emit runtimeHandleMembersChanged();
+  }
 }
 
 void MainWindow::openPlaybackSink(PlaybackSession& session) {
@@ -5716,6 +5839,33 @@ bool MainWindow::controlPlaybackHandle(std::uint64_t handleId,
   if (it == playbackSessions_.end()) {
     err = "Invalid or inactive playback handle.";
     return false;
+  }
+
+  if (it->second.callback) {
+    auto& session = it->second;
+    if (command == auxPlaybackCommand::AUX_PLAYBACK_STOP) {
+      if (session.sink) {
+        session.sink->disconnect(this);
+        session.sink->stop();
+        session.sink->deleteLater();
+      }
+      session.buffer->deleteLater();
+      playbackSessions_.erase(it);
+      engine_.updateRuntimeHandleMembers(handleId, {{"active", 0}, {"paused", 0}});
+    } else {
+      const bool pause = command == auxPlaybackCommand::AUX_PLAYBACK_PAUSE;
+      if (session.paused == pause) return true;
+      session.paused = pause;
+      if (session.sink) {
+        if (pause) session.sink->suspend();
+        else session.sink->resume();
+      }
+      if (pause) session.callback->timer->stop();
+      else QTimer::singleShot(0, this, [this, handleId] { playbackTick(handleId); });
+      engine_.updateRuntimeHandleMembers(handleId, {{"paused", pause ? 1.0 : 0.0}});
+    }
+    emit runtimeHandleMembersChanged();
+    return true;
   }
 
   if (command != auxPlaybackCommand::AUX_PLAYBACK_STOP) {
@@ -6382,10 +6532,11 @@ void MainWindow::updatePlaybackStats(PlaybackSession& session) {
 void MainWindow::refreshPlaybackHandles() {
   if (playbackSessions_.empty()) return;
   bool anyFinished = false;
+  std::vector<PlaybackSession> completed;
   for (auto it = playbackSessions_.begin(); it != playbackSessions_.end();) {
     PlaybackSession& session = it->second;
     if (!session.sink) {
-      if (session.paused || dynamic_cast<ProgressivePlaybackDevice*>(session.buffer)) {
+      if (session.callback || session.paused || dynamic_cast<ProgressivePlaybackDevice*>(session.buffer)) {
         ++it;
         continue;
       }
@@ -6410,6 +6561,7 @@ void MainWindow::refreshPlaybackHandles() {
       ++completedSegments;
     }
     const int repeatLeft = std::max(0, static_cast<int>(session.segmentEndFrames.size()) - completedSegments - 1);
+    if (session.callback) framesConsumed = session.callback->position;
     const double prog = session.totalFrames > 0
         ? 100.0 * static_cast<double>(framesConsumed) / static_cast<double>(session.totalFrames)
         : 100.0;
@@ -6440,6 +6592,7 @@ void MainWindow::refreshPlaybackHandles() {
       session.sink = nullptr;
       session.buffer = nullptr;
       anyFinished = true;
+      if (session.callback && !failed) completed.push_back(std::move(session));
       it = playbackSessions_.erase(it);
       if (finishedSink) {
         finishedSink->stop();
@@ -6452,6 +6605,9 @@ void MainWindow::refreshPlaybackHandles() {
       continue;
     }
     ++it;
+  }
+  for (const auto& session : completed) {
+    deliverPlaybackCallback(session, session.totalFrames, true);
   }
   if (anyFinished) {
     refreshVariables();

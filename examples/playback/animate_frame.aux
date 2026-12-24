@@ -1,0 +1,56 @@
+function [overview,wavex,freqx,traceLine,fftLine,tail,frames] = animate_frame(in)
+// Output variables persist between calls and are available on the playback handle.
+fs = in.?fs;
+n = round(fs * in.user / 1000);
+if n > in.total
+    n = in.total;
+end
+if n < 4
+    error("The analysis window needs at least four samples");
+end
+bins = floor(n/2) + 1;
+if in.?index == 0
+    // Setup gets the whole signal. Create the three axes and both lines once.
+    fig = plot(in.?data);
+    overview = gca();
+    overview.pos = [.08 .50 .88 .46];
+    leftpos = [.08 .10 .39 .29];
+    wavex = axes(leftpos);
+    wavex.pos = leftpos;
+    rightpos = [.57 .10 .39 .29];
+    freqx = axes(rightpos);
+    freqx.pos = rightpos;
+    wavex.xlim = [0 n/fs];
+    peak = max(abs(vector(in.?data))) * 1.1 + .001;
+    wavex.ylim = [-peak peak];
+    freqx.xlim = [0 fs/2000];
+    freqx.ylim = [-80 0];
+    tail = zeros(n);
+    traceLine = line(wavex,tail);
+    traceLine.color = [.11 .24 .70];
+    traceLine.drawallsamples = 1;
+    traceLine.xdata = (0:n-1)/fs;
+    fftLine = line(freqx,zeros(bins));
+    fftLine.color = [.11 .24 .70];
+    fftLine.drawallsamples = 1;
+    fftLine.xdata = (0:bins-1)*fs/n/1000;
+elseif length(in.?data) > 0
+    // Keep the last n samples, with leading silence during the first window.
+    samples = [tail vector(in.?data)];
+    tail = samples(length(samples)-n+1:length(samples));
+end
+frames = in.position;
+overview.selrange = [(frames-n)/fs frames/fs];
+traceLine.ydata = tail;
+
+// Hann window, one-sided amplitude spectrum in dBFS. Frequency is in kHz.
+w = .5 - .5*cos(6.283185307179586*(0:n-1)/(n-1));
+mag = abs(fft(tail*w));
+amp = mag(1:bins)*2/sum(w);
+amp(1) = amp(1)/2;
+if n == 2*floor(n/2)
+    amp(bins) = amp(bins)/2;
+end
+db = 20*log10(amp+1e-10);
+db(db < -80) = -80;
+fftLine.ydata = db;

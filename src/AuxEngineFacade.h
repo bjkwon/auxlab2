@@ -79,7 +79,7 @@ public:
 
   bool init();
   bool installGraphicsBackend(const auxGraphicsBackend& backend, std::string& err);
-  bool installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, std::string& err);
+  bool installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, auxPlaybackCallbackStartHook callbackStart, std::string& err);
   void clearGraphicsBackend();
   void clearPlaybackBackend();
   EvalResult eval(const std::string& command);
@@ -122,6 +122,8 @@ public:
   bool copyVar(const std::string& fromName, const std::string& toName);
   bool setHandleValues(const std::string& varName, const std::vector<std::uint64_t>& ids);
   bool updateRuntimeHandleMembers(std::uint64_t handleId, const std::map<std::string, double>& members);
+  bool invokePlaybackCallback(std::uint64_t id, const auxPlaybackCallbackSpec& spec,
+      const auxPlaybackCallbackPayload& payload, std::map<uint64_t, AuxObj>& graphics, std::string& output);
   bool invokeRecordCallback(std::uint64_t sessionId, const std::string& callbackName, const auxRecordCallbackPayload& payload, std::string& output);
   bool attachRecordCallbackOutputsToHandle(std::uint64_t sessionId, std::uint64_t handleId);
   std::string engineVersion() const;

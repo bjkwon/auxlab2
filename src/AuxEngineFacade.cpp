@@ -682,12 +682,12 @@ bool AuxEngineFacade::installGraphicsBackend(const auxGraphicsBackend& backend, 
   return true;
 }
 
-bool AuxEngineFacade::installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, std::string& err) {
+bool AuxEngineFacade::installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, auxPlaybackCallbackStartHook callbackStart, std::string& err) {
   if (!rootCtx_) {
     err = "AUX engine is not initialized.";
     return false;
   }
-  if (aux_install_playback_backend(rootCtx_, backend, startStream) != 0) {
+  if (aux_install_playback_backend(rootCtx_, backend, startStream, callbackStart) != 0) {
     err = "Failed to install playback backend.";
     return false;
   }
@@ -1467,6 +1467,16 @@ bool AuxEngineFacade::updateRuntimeHandleMembers(std::uint64_t handleId, const s
   }
   // Scalar status updates do not change the backing audio samples.
   return updated;
+}
+
+bool AuxEngineFacade::invokePlaybackCallback(std::uint64_t id, const auxPlaybackCallbackSpec& spec,
+      const auxPlaybackCallbackPayload& payload, std::map<uint64_t, AuxObj>& graphics, std::string& output) {
+  ScopedStdCapture capture;
+  std::string error;
+  const int status = aux_invoke_playback_callback(rootCtx_, id, spec, payload, graphics, error);
+  output = filterCapturedNoise(capture.output()) + error;
+  clearValueCaches();
+  return status == 0;
 }
 
 bool AuxEngineFacade::invokeRecordCallback(std::uint64_t sessionId,

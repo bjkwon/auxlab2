@@ -85,6 +85,7 @@ struct GraphicsLineHandle {
   QString lineStyle = "-";
   QString marker;
   int markerSize = 4;
+  bool drawAllSamples = false;
   int logicalChannel = 0;
 };
 

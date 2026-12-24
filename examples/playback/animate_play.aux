@@ -1,0 +1,12 @@
+function ph = animate_play(x, window_ms)
+// Play a mono signal and show the most recent window and its spectrum.
+if nargin < 2
+    window_ms = 100;
+end
+if isstereo(x)
+    error("Choose one channel for animate_play, e.g. animate_play(x.left)");
+end
+if window_ms <= 0
+    error("The analysis window must be positive");
+end
+ph = play(x, 33, "animate_frame", window_ms);

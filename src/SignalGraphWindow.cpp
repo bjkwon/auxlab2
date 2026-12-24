@@ -1383,7 +1383,12 @@ void SignalGraphWindow::drawLine(QPainter& p, const QRect& area, const GraphicsA
 
   const int width = std::max(1, area.width());
   const double samplesPerPixel = static_cast<double>(to - from) / width;
-  if (samplesPerPixel <= 1.0 && pen.style() != Qt::NoPen) {
+  if ((samplesPerPixel <= 1.0 || line.drawAllSamples) && pen.style() != Qt::NoPen) {
+    if (line.drawAllSamples) {
+      p.save();
+      p.setClipRect(area);
+      p.setRenderHint(QPainter::Antialiasing, true);
+    }
     QPainterPath path;
     bool segmentOpen = false;
     QVector<QPointF> markerPoints;
@@ -1426,6 +1431,7 @@ void SignalGraphWindow::drawLine(QPainter& p, const QRect& area, const GraphicsA
         drawMarker(p, markerPoints[i], line.marker, line.markerSize);
       }
     }
+    if (line.drawAllSamples) p.restore();
     return;
   }
 

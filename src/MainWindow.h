@@ -66,7 +66,8 @@ public:
   bool deleteGraphicsHandle(std::uint64_t handleId, std::string& err);
   bool repaintGraphicsHandle(std::uint64_t handleId, std::string& err);
   bool startStreamPlayback(std::uint64_t handleId, const std::string& source, std::string& err);
-  bool startPlaybackHandle(std::uint64_t handleId, AuxObj obj, int repeatCount, bool reuseExistingHandle, std::string& err);
+  bool startPlaybackHandle(std::uint64_t handleId, AuxObj obj, int repeatCount, bool reuseExistingHandle, std::string& err,
+                           const auxPlaybackCallbackSpec* callback = nullptr);
   bool controlPlaybackHandle(std::uint64_t handleId, auxPlaybackCommand command, std::string& err);
   bool startAsyncRecordHandle(std::uint64_t handleId, const auxAsyncRecordSpec& spec, std::string& err);
   bool controlAsyncRecordHandle(std::uint64_t handleId, auxRecordCommand command, std::string& err);
@@ -300,7 +301,14 @@ private:
     size_t displayed = 0;
   };
   std::map<std::uint64_t, ProgressivePlot> progressivePlots_;
+  struct PlaybackCallback {
+    auxPlaybackCallbackSpec spec;
+    QTimer* timer = nullptr;
+    int index = 0;
+    int position = 0;
+  };
   struct PlaybackSession {
+    std::shared_ptr<PlaybackCallback> callback;
     std::uint64_t handleId = 0;
     QAudioSink* sink = nullptr;
     QIODevice* buffer = nullptr;
@@ -318,6 +326,8 @@ private:
     std::chrono::steady_clock::time_point deviceStarvedSince;
     double deviceStarvedMs = 0;
   };
+  void playbackTick(std::uint64_t id);
+  bool deliverPlaybackCallback(const PlaybackSession& session, int position, bool done);
   void openPlaybackSink(PlaybackSession& session);
   void updatePlaybackStats(PlaybackSession& session);
   std::map<std::uint64_t, PlaybackSession> playbackSessions_;
