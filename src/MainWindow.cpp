@@ -3015,7 +3015,20 @@ void MainWindow::runCommandInternal(const QString& cmd, bool addToHistory, bool 
     reverseSearchIndex_ = -1;
     return;
   }
-  actual = rewriteSelectedRangeCaptures(actual);
+  QString selectionError;
+  actual = rewriteSelectedRangeCaptures(actual, selectionError);
+  if (!selectionError.isEmpty()) {
+    if (addToHistory) {
+      addHistory(historyCommand);
+    }
+    commandBox_->appendExecutionResult(selectionError);
+    updateCommandPrompt();
+    historyNavIndex_ = -1;
+    historyDraft_.clear();
+    reverseSearchActive_ = false;
+    reverseSearchTerm_.clear();
+    return;
+  }
   if (addToHistory && !actual.trimmed().isEmpty()) {
     addHistory(historyCommand);
   }
@@ -3209,7 +3222,7 @@ QString MainWindow::translateShorthandLine(const QString& line) const {
   return QStringLiteral("%1=%2").arg(name, pieces.join(QStringLiteral("++")));
 }
 
-QString MainWindow::rewriteSelectedRangeCaptures(const QString& cmd) const {
+QString MainWindow::rewriteSelectedRangeCaptures(const QString& cmd, QString& error) const {
   QString out;
   out.reserve(cmd.size());
 
@@ -3282,7 +3295,12 @@ QString MainWindow::rewriteSelectedRangeCaptures(const QString& cmd) const {
           afterShortcut = afterSelector;
           break;
         }
-        out.append(selectedRangeCaptureExpression(varName, channelSelector));
+        const QString capture = selectedRangeCaptureExpression(varName, channelSelector);
+        if (capture.isEmpty()) {
+          error = QStringLiteral("Error: %1.?sel requires an open plot named %1.").arg(varName);
+          return {};
+        }
+        out.append(capture);
         i = afterShortcut;
         continue;
       }
@@ -3298,7 +3316,7 @@ QString MainWindow::selectedRangeCaptureExpression(const QString& varName, const
   const QString target = channelSelector.isEmpty() ? varName : QString("%1.%2").arg(varName, channelSelector);
   auto* window = graphicsManager_.findNamedFigure(varName);
   if (!window) {
-    return QString("%1([])").arg(target);
+    return {};
   }
 
   const auto selected = window->selectedRangeCapture();

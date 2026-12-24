@@ -404,6 +404,7 @@ Open at least one graph window and verify:
 - `-` zooms out
 - `Left` / `Right` pans
 - drag-select then `Enter` zooms to selection
+- on a waveform with different tones in each half, press `F4` and drag within one half. On release, the overlay shows only that tone. Select the other half and verify the peak moves. Click to clear the selection and verify both peaks return in full view.
 - with a selection active, `Shift` + click extends the selection edge to the clicked point
 - left `Shift` + `Left` / `Right` nudges the selection start by about 1/100 of the visible range
 - right `Shift` + `Left` / `Right` nudges the selection end by about 1/100 of the visible range

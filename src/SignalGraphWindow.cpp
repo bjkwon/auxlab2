@@ -472,8 +472,8 @@ void SignalGraphWindow::updateData(const SignalDataPtr& data) {
   ++dataSerial_;
   fftComputed_ = false;
   fftDb_.clear();
-  fftViewStart_ = -1;
-  fftViewLen_ = -1;
+  fftStart_ = -1;
+  fftLen_ = -1;
   fftDataSerial_ = -1;
   if (!data_->channels.empty()) {
     const int totalLen = std::max(1, totalTimelineSamples(*data_));
@@ -689,12 +689,8 @@ void SignalGraphWindow::ensureSpectrumData() {
     return;
   }
 
-  Range range = clampRange({viewStart_, viewStart_ + std::max(1, viewLen_)});
-  const Range sel = normalizedSelection();
-  if (sel.end > sel.start) {
-    range = clampRange(sel);
-  }
-  const int len = std::max(1, range.end - range.start);
+  const Range range = clampRange(selectedOrVisibleRange());
+  const int len = range.end - range.start;
   if (spectrumDataSerial_ == dataSerial_ && spectrumStart_ == range.start && spectrumLen_ == len) {
     return;
   }
@@ -1617,7 +1613,7 @@ bool SignalGraphWindow::nudgeSelectionWithShiftArrow(int direction) {
 
 void SignalGraphWindow::togglePlayPause() {
   if (!audioSink_) {
-    startPlaybackForRange(activePlaybackRange());
+    startPlaybackForRange(selectedOrVisibleRange());
     return;
   }
 
@@ -1626,7 +1622,7 @@ void SignalGraphWindow::togglePlayPause() {
   } else if (audioSink_->state() == QAudio::SuspendedState) {
     audioSink_->resume();
   } else {
-    startPlaybackForRange(activePlaybackRange());
+    startPlaybackForRange(selectedOrVisibleRange());
   }
 }
 
@@ -1721,7 +1717,7 @@ void SignalGraphWindow::startPlaybackFromSample(const Range& range, int startSam
   updatePlaybackTitle();
 }
 
-SignalGraphWindow::Range SignalGraphWindow::activePlaybackRange() const {
+SignalGraphWindow::Range SignalGraphWindow::selectedOrVisibleRange() const {
   auto sel = normalizedSelection();
   if (sel.end > sel.start) {
     return sel;
@@ -1922,7 +1918,7 @@ void SignalGraphWindow::handlePlaybackAfterRangeChange() {
   }
 
   const bool wasPaused = audioSink_->state() == QAudio::SuspendedState;
-  const Range newRange = activePlaybackRange();
+  const Range newRange = selectedOrVisibleRange();
   if (sample < newRange.start || sample >= newRange.end) {
     stopPlayback();
     return;
@@ -2539,19 +2535,24 @@ void SignalGraphWindow::toggleFftOverlay() {
 }
 
 void SignalGraphWindow::ensureFftData() {
-  const bool stale = !fftComputed_ || fftViewStart_ != viewStart_ || fftViewLen_ != viewLen_ || fftDataSerial_ != dataSerial_;
-  if (!stale) {
+  // Keep the previous overlay during a drag, as for the spectrum axes.
+  if (selecting_ && fftComputed_ && fftDataSerial_ == dataSerial_) {
+    return;
+  }
+  const Range range = clampRange(selectedOrVisibleRange());
+  const int len = range.end - range.start;
+  if (fftComputed_ && fftDataSerial_ == dataSerial_ && fftStart_ == range.start && fftLen_ == len) {
     return;
   }
   fftComputed_ = true;
-  fftViewStart_ = viewStart_;
-  fftViewLen_ = viewLen_;
+  fftStart_ = range.start;
+  fftLen_ = len;
   fftDataSerial_ = dataSerial_;
   fftDb_.clear();
   if (!fftProvider_) {
     return;
   }
-  fftDb_ = fftProvider_(viewStart_, viewLen_, std::nullopt);
+  fftDb_ = fftProvider_(range.start, len, std::nullopt);
 }
 
 std::vector<SignalGraphWindow::FftPaneLayout> SignalGraphWindow::buildFftPaneLayouts(const QRect& plot, int nChannels) const {

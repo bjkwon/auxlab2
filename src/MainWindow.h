@@ -140,7 +140,7 @@ private:
   void redoObjectCommand();
   QString translateShorthandLines(const QString& text) const;
   QString translateShorthandLine(const QString& line) const;
-  QString rewriteSelectedRangeCaptures(const QString& cmd) const;
+  QString rewriteSelectedRangeCaptures(const QString& cmd, QString& error) const;
   QString selectedRangeCaptureExpression(const QString& varName, const QString& channelSelector = QString()) const;
   bool tryHandleGraphicsCommand(const QString& cmd, QString& output);
   void onAsyncPollTick();

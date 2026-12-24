@@ -27,7 +27,7 @@ public:
     QString sourcePath;
   };
 
-  // (viewStart, viewLen, unclampedFloorDb): nullopt yields dB clamped to -80..0.
+  // (startSample, sampleCount, unclampedFloorDb): nullopt yields dB clamped to -80..0.
   using FftProvider = std::function<std::vector<std::vector<double>>(int, int, std::optional<double>)>;
   struct FftPaneLayout {
     int channel = 0;
@@ -137,7 +137,7 @@ private:
   void stopPlayback();
   void startPlaybackForRange(const Range& range);
   void startPlaybackFromSample(const Range& range, int startSample, bool startPaused);
-  Range activePlaybackRange() const;
+  Range selectedOrVisibleRange() const;
   Range normalizedSelection() const;
   Range selectionForAxes(std::uint64_t axesId) const;
   void setSelectionForAxes(std::uint64_t axesId, const Range& range);
@@ -202,8 +202,8 @@ private:
   bool fftComputed_ = false;
   FftProvider fftProvider_;
   std::vector<std::vector<double>> fftDb_;
-  int fftViewStart_ = -1;
-  int fftViewLen_ = -1;
+  int fftStart_ = -1;
+  int fftLen_ = -1;
   int fftDataSerial_ = -1;
   std::vector<QPoint> fftPaneOffsets_;
   bool fftMovePending_ = false;
