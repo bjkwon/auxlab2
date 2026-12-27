@@ -1,9 +1,9 @@
-function [clean, estimated, state] = aec_nlms(reference, microphone, adapt, state, mu)
+function [e, y, state] = aec_nlms(x, d, adapt, state, mu)
 // Offline, mono, real-valued NLMS. All inputs/outputs are sample vectors.
 // state.w: FIR coefficients, state.u: reference delay line, newest sample first.
 // adapt is a per-sample 0/1 mask. Pass the returned state to the next chunk.
-if length(reference) != length(microphone) || length(adapt) != length(reference)
-    error("reference, microphone and adapt must have equal lengths")
+if length(x) != length(d) || length(adapt) != length(x)
+    error("x, d and adapt must have equal lengths")
 end
 if mu <= 0 || mu >= 2
     error("Use an NLMS step size between 0 and 2")
@@ -14,16 +14,22 @@ M = length(w)
 if M < 2 || length(u) != M
     error("Initialize state.w and state.u with zeros(M), M >= 2")
 end
-clean = zeros(length(reference))
-estimated = zeros(length(reference))
-for n = 1:length(reference)
-    u = [reference(n) u(1:M-1)]
-    estimated(n) = sum(w * u)
-    clean(n) = microphone(n) - estimated(n)
-    energy = sum(u * u)
-    if adapt(n) > .5 && energy > 1e-10
-        w += (mu * clean(n) / (energy + 1e-8)) * u
+e = zeros(length(x))
+y = zeros(length(x))
+epsilon = 1e-8
+min_energy = 1e-10
+for n = 1:length(x)
+    u = [x(n) u(1:M-1)]
+    // w is the full M-tap vector at time n.
+    y(n) = sum(w * u)
+    e(n) = d(n) - y(n)
+    ref_energy = sum(u * u)
+    if adapt(n) > .5 && ref_energy > min_energy
+        alpha = mu * e(n) / (ref_energy + epsilon)
+        delta_w = alpha * u
+        w += delta_w // full vector for time n+1
     end
+    // If adaptation is disabled, w(n+1) = w(n).
 end
 state.w = w
 state.u = u

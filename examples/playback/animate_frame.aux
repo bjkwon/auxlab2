@@ -23,7 +23,7 @@ if in.?index == 0
     wavex.xlim = [0 n/fs];
     peak = max(abs(vector(in.?data))) * 1.1 + .001;
     wavex.ylim = [-peak peak];
-    freqx.xlim = [0 fs/2000];
+    freqx.xlim = [0 fs/4000];
     freqx.ylim = [-80 0];
     tail = zeros(n);
     traceLine = line(wavex,tail);
@@ -40,7 +40,12 @@ elseif length(in.?data) > 0
     tail = samples(length(samples)-n+1:length(samples));
 end
 frames = in.position;
-overview.selrange = [(frames-n)/fs frames/fs];
+if in.done
+    // Release the moving selection so Space can play the visible range again.
+    overview.selrange = [];
+else
+    overview.selrange = [(frames-n)/fs frames/fs];
+end
 traceLine.ydata = tail;
 
 // Hann window, one-sided amplitude spectrum in dBFS. Frequency is in kHz.

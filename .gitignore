@@ -12,3 +12,4 @@ compile_commands.json
 *.dll
 *.exe
 .DS_Store
+/crashreport1.log
