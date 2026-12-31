@@ -7,6 +7,7 @@
 #include <QBuffer>
 #include <QCloseEvent>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QPointer>
 #include <QRect>
@@ -145,7 +146,10 @@ private:
   QString selectedRangeCaptureExpression(const QString& varName, const QString& channelSelector = QString()) const;
   bool tryHandleGraphicsCommand(const QString& cmd, QString& output);
   void onAsyncPollTick();
-  void processRecordingSessions();
+  struct RecordingSession;
+  void processRecordingSessions(RecordingSession* only = nullptr);
+  void monitorRecording(std::uint64_t handleId);
+  void finishRecordingSession(std::uint64_t handleId, bool completed);
   void syncRecordCallbackGraphicsOutputs(std::uint64_t recordHandleId);
   void updateCommandPrompt();
   void appendConsoleMessage(const QString& text);
@@ -335,10 +339,17 @@ private:
   void refreshStreamHandles();
 
   struct RecordingSession {
+    void stopCapture();
+
     std::uint64_t handleId = 0;
     QAudioSource* source = nullptr;
     AudioCaptureSink* sink = nullptr;
-    QTimer* stopTimer = nullptr;
+    QTimer* captureMonitor = nullptr;
+    QElapsedTimer lastProgress;
+    qsizetype observedFrames = 0;
+    bool waitingForInput = true;
+    qsizetype inputLimit = 0;
+    qsizetype outputLimit = 0;
     int sampleRate = 0;
     int channelCount = 0;
     int deviceId = 0;
@@ -351,7 +362,6 @@ private:
     int captureSampleFormat = -1;
     double durationMs = -1.0;
     double blockMs = 100.0;
-    int remainingDurationMs = -1;
     qsizetype rawBytesConsumed = 0;
     qsizetype outputFramesProduced = 0;
     std::vector<double> capturedInterleaved;
@@ -359,7 +369,6 @@ private:
     std::vector<std::vector<double>> readyBlocks;
     bool active = false;
     bool paused = false;
-    bool stopDueToTimeout = false;
   };
 
   std::map<std::uint64_t, RecordingSession> recordingSessions_;

@@ -465,6 +465,8 @@ Expected:
 
 ## 9. Playback Handle Checklist
 
+Run `#audiooutputs` and compare the IDs and names with **Settings → Audio Output Devices**. Check that ID `0` matches the system default. With the dialog open, change the system default and confirm the list refreshes. Run the command again and verify the lists agree. At low volume, check that `play(x, 2)` plays twice on the new default. Restore the original default. With no outputs, both views should report that explicitly.
+
 ### 9.1 Start playback
 
 Run:
@@ -543,6 +545,10 @@ Check:
 
 ## 10. Synchronous Recording Checklist
 
+Before recording, run `#audioinputs` and compare the output with **Settings → Audio Input Devices**. Check that each input appears once and ID `0` names the system default. Change the default to another input while the dialog is open and verify the list updates. Run `#audioinputs` again and compare the new IDs. Restore the original default.
+
+With distinguishable sources, verify that both `record(id, 1000, 1)` and the callback form in section 11 capture the listed source for ID `0` and a nonzero ID. If no inputs are available, both views should report that explicitly.
+
 ### 10.1 Mono and stereo sync recording
 
 Run:
@@ -569,7 +575,23 @@ Expected:
 - data looks plausible
 - playback works
 
-### 10.3 Sync recording negative cases
+### 10.3 Back-to-back microphone capture
+
+Run these calls together while speaking continuously.
+
+```aux
+a=record(0,3000,1); b=record(0,3000,1)
+```
+
+- Check that each call shows “Starting microphone…” followed by “Recording…” as input arrives.
+- On macOS with `BuiltInMicrophoneDevice`, the first 200 ms of device input
+  are discarded during startup. Check the first 250 ms of both takes with
+  continuous sound for a fade to silence and back. Repeat with the callback
+  in section 11.5. Both modes should retain the full requested duration.
+- Verify that each waveform contains three seconds of audio. Look for a flat tail and listen for interruptions within each take.
+- Expect a short break between takes while the device reopens. Use one longer recording when uninterrupted capture is required.
+
+### 10.4 Sync recording negative cases
 
 Run:
 
@@ -665,8 +687,59 @@ Check:
 
 - pause sets `paused`
 - resume clears `paused`
+- For the built-in Mac microphone, repeat with 0.5 s and 2.2 s pauses while
+  providing continuous sound. Check that “Resuming microphone…” stays visible
+  through the 200 ms warm-up. Inspect the first 300 ms of saved audio after
+  each pause for a fade to silence and back. Both takes should contain the
+  full requested duration, excluding pause and warm-up time.
 - stop ends recording
 - after stop, `active` becomes `0`
+
+### 11.4 Callback failure during recording
+
+Save this as `failrec.aux` on the search path.
+
+```aux
+function out=failrec(in)
+if in.?index==0
+    out=missing_open_value
+else
+    out=missing_block_value
+end
+```
+
+Run `rh=record(0,1000,1,100).failrec` with both names undefined. Check that the
+console reports the open error once, the app remains responsive, and both
+`rh.active` and `rh.paused` are zero. Wait past the timeout and check for no
+additional errors.
+
+Change the first assignment to `out=0` and repeat in a fresh session. Check
+for one error on the first audio block and the same inactive handle state.
+Start a working callback afterward and verify that recording still works.
+
+### 11.5 Timed callback capture
+
+Save this as `checkcapture.aux` on the search path.
+
+```aux
+function [out,idx]=checkcapture(in)
+idx=in.?index
+if in.?index==0
+    out=[]
+else
+    out ++= in.?data
+end
+```
+
+At 16 kHz run `rh=record(0,2050,1,100).checkcapture`. Repeat with a pause
+and resume during capture. Verify both runs.
+
+- The status bar shows recording progress after audio arrives. Progress freezes during pause.
+- The callback receives 20 full blocks and one final 50 ms block. Check that
+  `rh.idx` is 21 and `rh.out` contains 32,800 samples without added silence.
+- Check that `rh.durRec` is 2050, `rh.prog` is 100, and `rh.durLeft`,
+  `rh.active` and `rh.paused` are zero.
+- Stop another take early and check that the output ends at the actual stop time.
 
 ## 12. Async Recording Callback + Graphics
 

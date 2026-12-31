@@ -25,6 +25,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QEventLoop>
 #include <QFile>
@@ -126,6 +127,50 @@ constexpr int kMaxAsyncCapturePollMs = 5000;
 constexpr int kMaxObjectUndoCheckpoints = 20;
 constexpr const char* kObjectUndoVarPrefix = "__auxlab2_undo_";
 
+QList<QAudioDevice> audioDevices(QAudioDevice::Mode mode) {
+  const bool input = mode == QAudioDevice::Input;
+  auto devices = input ? QMediaDevices::audioInputs() : QMediaDevices::audioOutputs();
+  // Reserve 0 for the default. Reuse its old slot so other positive IDs stay unchanged.
+  const auto defaultIndex = devices.indexOf(input ? QMediaDevices::defaultAudioInput()
+                                                 : QMediaDevices::defaultAudioOutput());
+  if (defaultIndex > 0) {
+    devices.swapItemsAt(0, defaultIndex);
+  }
+  return devices;
+}
+
+QAudioDevice recordingInput(int id, std::string& err) {
+  const auto inputs = audioDevices(QAudioDevice::Input);
+  if (inputs.isEmpty()) {
+    err = "No audio input devices are available.";
+    return {};
+  }
+  if (id < 0 || id >= inputs.size()) {
+    err = "Requested audio input device is out of range. Use #audioinputs to list current IDs.";
+    return {};
+  }
+  return inputs[id];
+}
+
+QString audioDeviceList(QAudioDevice::Mode mode) {
+  const auto devices = audioDevices(mode);
+  const bool input = mode == QAudioDevice::Input;
+  if (devices.isEmpty()) {
+    return input ? QStringLiteral("No audio input devices are available.")
+                 : QStringLiteral("No audio output devices are available.");
+  }
+  QStringList lines{input ? QStringLiteral("Audio inputs for record(id, duration_ms, channels)")
+                          : QStringLiteral("Audio outputs (play() uses the system default)")};
+  for (qsizetype i = 0; i < devices.size(); ++i) {
+    QString line = QStringLiteral("%1  %2").arg(i).arg(devices[i].description());
+    if (i == 0) {
+      line += QStringLiteral(" (default)");
+    }
+    lines.append(line);
+  }
+  return lines.join(QLatin1Char('\n'));
+}
+
 enum AudioVariableColumn {
   AudioColumnName = 0,
   AudioColumnChannels,
@@ -141,9 +186,37 @@ class AudioCaptureSink final : public QIODevice {
 public:
   explicit AudioCaptureSink(QObject* parent = nullptr) : QIODevice(parent) {}
 
+  void openForCapture(const QAudioDevice& device, const QAudioFormat& format) {
+    open(QIODevice::WriteOnly);
+#ifdef Q_OS_MACOS
+    // The built-in Mac microphone fades out and back in for about 180 ms
+    // on both start and resume. Leave quiet audio elsewhere untouched.
+    if (device.id() == "BuiltInMicrophoneDevice") {
+      warmupBytes_ = format.bytesForDuration(200000);
+      startupBytes_ = warmupBytes_;
+    }
+#else
+    Q_UNUSED(device);
+    Q_UNUSED(format);
+#endif
+  }
+
   bool open(OpenMode mode) override {
+    warmupBytes_ = 0;
+    startupBytes_ = 0;
     data_.clear();
     return QIODevice::open(mode | QIODevice::WriteOnly);
+  }
+
+  qsizetype prepareForResume() {
+    QMutexLocker locker(&mutex_);
+    startupBytes_ = warmupBytes_;
+    return data_.size();
+  }
+
+  qsizetype capturedBytes() const {
+    QMutexLocker locker(&mutex_);
+    return data_.size();
   }
 
   QByteArray snapshot() const {
@@ -159,12 +232,16 @@ protected:
       return 0;
     }
     QMutexLocker locker(&mutex_);
-    data_.append(data, static_cast<qsizetype>(len));
+    const qint64 skipped = std::min(startupBytes_, len);
+    startupBytes_ -= skipped;
+    data_.append(data + skipped, static_cast<qsizetype>(len - skipped));
     return len;
   }
 
 private:
   mutable QMutex mutex_;
+  qint64 warmupBytes_ = 0;
+  qint64 startupBytes_ = 0;
   QByteArray data_;
 };
 
@@ -1804,6 +1881,34 @@ void MainWindow::buildMenus() {
   auto* settingsMenu = menuBar()->addMenu("&Settings");
   showSettingsAction_ = settingsMenu->addAction("View Runtime &Settings");
 
+  const auto showAudioDevices = [this](QAudioDevice::Mode mode) {
+    const bool input = mode == QAudioDevice::Input;
+    QDialog dialog(this);
+    dialog.setWindowTitle(input ? "Audio Input Devices" : "Audio Output Devices");
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QPlainTextEdit(&dialog);
+    list->setReadOnly(true);
+    layout->addWidget(list);
+    const QString command = input ? QStringLiteral("#audioinputs") : QStringLiteral("#audiooutputs");
+    layout->addWidget(new QLabel(QStringLiteral("Run %1 in the console to see current IDs.").arg(command), &dialog));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    QMediaDevices devices;
+    const auto refresh = [list, mode]() { list->setPlainText(audioDeviceList(mode)); };
+    connect(&devices, input ? &QMediaDevices::audioInputsChanged : &QMediaDevices::audioOutputsChanged,
+            list, refresh);
+    refresh();
+    dialog.resize(500, 280);
+    dialog.exec();
+  };
+  settingsMenu->addAction("Audio &Input Devices...", this, [showAudioDevices]() {
+    showAudioDevices(QAudioDevice::Input);
+  });
+  settingsMenu->addAction("Audio &Output Devices...", this, [showAudioDevices]() {
+    showAudioDevices(QAudioDevice::Output);
+  });
+
   auto* helpMenu = menuBar()->addMenu("&Help");
   showAboutAction_ = helpMenu->addAction("&About auxlab2");
 
@@ -2615,11 +2720,19 @@ void MainWindow::finishCommandSegments() {
   reverseSearchIndex_ = -1;
 }
 
-// Handles '#pwd' and '#cd' in-process: a child shell's cd would not outlive the child. A cd
+// Handle device queries locally. '#pwd' and '#cd' also run in-process: a child shell's cd would not outlive the child. A cd
 // combined with shell operators or variables (e.g. "cd build && make") runs in the shell and
 // does not change auxlab2's directory.
 bool MainWindow::runBuiltinShellCommand(const QString& shellCmd, QString& output, bool& ok) {
   ok = true;
+  if (shellCmd == QStringLiteral("audioinputs")) {
+    output = audioDeviceList(QAudioDevice::Input);
+    return true;
+  }
+  if (shellCmd == QStringLiteral("audiooutputs")) {
+    output = audioDeviceList(QAudioDevice::Output);
+    return true;
+  }
   static const QRegularExpression kPwd(R"(^pwd\s*$)");
   static const QRegularExpression kCd(R"(^(?:cd|chdir)(?:\s+(.*))?$)");
   static const QRegularExpression kShellSyntax(R"([;&|<>`$*?])");
@@ -3103,41 +3216,11 @@ void MainWindow::runCommandInternal(const QString& cmd, bool addToHistory, bool 
         R"(^\s*record\s*\(.*\)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*;?\s*$)");
     const QRegularExpressionMatch asyncRecordMatch = kAsyncRecordAssign.match(actual.trimmed());
     const QRegularExpressionMatch asyncRecordExprMatch = kAsyncRecordExpr.match(actual.trimmed());
-    if (result.status != static_cast<int>(auxEvalStatus::AUX_EVAL_OK) &&
+    // The engine binds the handle and its members. Only shorten the console preview.
+    if (result.status == static_cast<int>(auxEvalStatus::AUX_EVAL_OK) &&
         lastStartedAsyncRecordHandle_ != 0 &&
-        asyncRecordMatch.hasMatch() &&
-        asyncRecordMatch.captured(2) == lastStartedAsyncRecordCallback_ &&
-        recordingSessions_.find(lastStartedAsyncRecordHandle_) != recordingSessions_.end()) {
-      engine_.setHandleValues(asyncRecordMatch.captured(1).toStdString(), {lastStartedAsyncRecordHandle_});
-      const auto strayCallbackVar = engine_.getScalarValue(lastStartedAsyncRecordCallback_.toStdString());
-      if (strayCallbackVar.has_value()) {
-        const auto rounded = static_cast<long long>(std::llround(*strayCallbackVar));
-        if (rounded > 0 &&
-            std::fabs(*strayCallbackVar - static_cast<double>(rounded)) < 1e-9 &&
-            static_cast<std::uint64_t>(rounded) == lastStartedAsyncRecordHandle_ &&
-            asyncRecordMatch.captured(1) != lastStartedAsyncRecordCallback_) {
-          engine_.deleteVar(lastStartedAsyncRecordCallback_.toStdString());
-        }
-      }
-      result.status = static_cast<int>(auxEvalStatus::AUX_EVAL_OK);
-      result.output = QString("audio_record handle %1").arg(lastStartedAsyncRecordHandle_).toStdString();
-    } else if (result.status == static_cast<int>(auxEvalStatus::AUX_EVAL_OK) &&
-               lastStartedAsyncRecordHandle_ != 0 &&
-               ((asyncRecordMatch.hasMatch() && asyncRecordMatch.captured(2) == lastStartedAsyncRecordCallback_) ||
-                (asyncRecordExprMatch.hasMatch() && asyncRecordExprMatch.captured(1) == lastStartedAsyncRecordCallback_))) {
-      if (asyncRecordMatch.hasMatch()) {
-        engine_.setHandleValues(asyncRecordMatch.captured(1).toStdString(), {lastStartedAsyncRecordHandle_});
-        const auto strayCallbackVar = engine_.getScalarValue(lastStartedAsyncRecordCallback_.toStdString());
-        if (strayCallbackVar.has_value()) {
-          const auto rounded = static_cast<long long>(std::llround(*strayCallbackVar));
-          if (rounded > 0 &&
-              std::fabs(*strayCallbackVar - static_cast<double>(rounded)) < 1e-9 &&
-              static_cast<std::uint64_t>(rounded) == lastStartedAsyncRecordHandle_ &&
-              asyncRecordMatch.captured(1) != lastStartedAsyncRecordCallback_) {
-            engine_.deleteVar(lastStartedAsyncRecordCallback_.toStdString());
-          }
-        }
-      }
+        ((asyncRecordMatch.hasMatch() && asyncRecordMatch.captured(2) == lastStartedAsyncRecordCallback_) ||
+         (asyncRecordExprMatch.hasMatch() && asyncRecordExprMatch.captured(1) == lastStartedAsyncRecordCallback_))) {
       result.output = QString("audio_record handle %1").arg(lastStartedAsyncRecordHandle_).toStdString();
     }
     updateCommandPrompt();
@@ -4458,7 +4541,7 @@ void MainWindow::syncRecordCallbackGraphicsOutputs(std::uint64_t recordHandleId)
   }
 }
 
-void MainWindow::processRecordingSessions() {
+void MainWindow::processRecordingSessions(RecordingSession* only) {
   bool anyUpdated = false;
   std::vector<std::uint64_t> failedSessions;
   QStringList callbackMessages;
@@ -4467,6 +4550,9 @@ void MainWindow::processRecordingSessions() {
 
   for (auto& entry : recordingSessions_) {
     RecordingSession& session = entry.second;
+    if (only && only != &session) {
+      continue;
+    }
     if (!session.callbackOpenDelivered && !session.callbackName.isEmpty()) {
       auxRecordCallbackPayload payload;
       payload.sample_rate = session.sampleRate;
@@ -4500,8 +4586,11 @@ void MainWindow::processRecordingSessions() {
       continue;
     }
 
-    const qsizetype completeBytes = rawData.size() - (rawData.size() % bytesPerFrame);
-    if (completeBytes <= session.rawBytesConsumed) {
+    // A Qt input block can cross the requested endpoint before the monitor fires.
+    const qsizetype availableFrames = rawData.size() / bytesPerFrame;
+    const qsizetype completeBytes = bytesPerFrame * (session.inputLimit > 0
+        ? std::min(availableFrames, session.inputLimit) : availableFrames);
+    if (completeBytes == 0 || (completeBytes <= session.rawBytesConsumed && session.source)) {
       continue;
     }
 
@@ -4522,9 +4611,8 @@ void MainWindow::processRecordingSessions() {
 
     const qsizetype captureFrames =
         static_cast<qsizetype>(session.capturedInterleaved.size() / static_cast<size_t>(session.captureChannels));
-    if (captureFrames <= 1) {
-      continue;
-    }
+    const bool fullDuration = session.inputLimit > 0 && captureFrames == session.inputLimit;
+    const bool draining = fullDuration || !session.source;
 
     auto sourceSampleAt = [&](qsizetype frameIndex, int requestedChannel) -> double {
       frameIndex = std::clamp<qsizetype>(frameIndex, 0, captureFrames - 1);
@@ -4545,11 +4633,14 @@ void MainWindow::processRecordingSessions() {
     };
 
     const double ratio = static_cast<double>(session.captureSampleRate) / static_cast<double>(session.sampleRate);
-    while (true) {
+    const qsizetype frameLimit = fullDuration ? session.outputLimit
+        : static_cast<qsizetype>(std::llround(captureFrames / ratio));
+    while (session.outputFramesProduced < frameLimit &&
+           (!session.outputLimit || session.outputFramesProduced < session.outputLimit)) {
       const double srcPos = static_cast<double>(session.outputFramesProduced) * ratio;
       const qsizetype srcIndex0 = static_cast<qsizetype>(std::floor(srcPos));
       const qsizetype srcIndex1 = srcIndex0 + 1;
-      if (srcIndex1 >= captureFrames) {
+      if (!draining && srcIndex1 >= captureFrames && srcPos > srcIndex0) {
         break;
       }
       const double frac = srcPos - static_cast<double>(srcIndex0);
@@ -4583,7 +4674,7 @@ void MainWindow::processRecordingSessions() {
     engine_.updateRuntimeHandleMembers(session.handleId, members);
     anyUpdated = true;
 
-    while (!session.readyBlocks.empty() && failedSessions.end() == std::find(failedSessions.begin(), failedSessions.end(), session.handleId)) {
+    while (!session.readyBlocks.empty()) {
       auxRecordCallbackPayload payload;
       payload.sample_rate = session.sampleRate;
       payload.num_channels = session.channelCount;
@@ -4609,9 +4700,10 @@ void MainWindow::processRecordingSessions() {
     }
   }
 
+  // Normal stop drains audio and would invoke the failed callback again.
   for (std::uint64_t handleId : failedSessions) {
-    std::string ignored;
-    controlAsyncRecordHandle(handleId, auxRecordCommand::AUX_RECORD_STOP, ignored);
+    finishRecordingSession(handleId, false);
+    anyUpdated = true;
   }
 
   for (const QString& msg : callbackMessages) {
@@ -6020,24 +6112,8 @@ bool MainWindow::recordAudio(int deviceId,
     return false;
   }
 
-  const QList<QAudioDevice> inputs = QMediaDevices::audioInputs();
-  if (inputs.isEmpty()) {
-    err = "No audio input devices are available.";
-    return false;
-  }
-
-  QAudioDevice selected = QMediaDevices::defaultAudioInput();
-  if (deviceId > 0) {
-    if (deviceId >= inputs.size()) {
-      err = "Requested audio input device is out of range.";
-      return false;
-    }
-    selected = inputs[deviceId];
-  } else if (selected.isNull()) {
-    selected = inputs.front();
-  }
+  const QAudioDevice selected = recordingInput(deviceId, err);
   if (selected.isNull()) {
-    err = "Failed to select an audio input device.";
     return false;
   }
 
@@ -6076,16 +6152,47 @@ bool MainWindow::recordAudio(int deviceId,
     return false;
   }
 
-  QAudioSource source(selected, fmt);
+  const int bytesPerFrame = fmt.bytesPerFrame();
+  const double inputFrames = durationMs * fmt.sampleRate() / 1000.0;
+  const double outputFrames = durationMs * sampleRate / 1000.0;
+  if (!std::isfinite(inputFrames) || inputFrames >= std::numeric_limits<qsizetype>::max() / bytesPerFrame ||
+      outputFrames > std::numeric_limits<unsigned int>::max()) {
+    err = "Requested recording is too long.";
+    return false;
+  }
+  const qsizetype captureFrames = std::max<qsizetype>(1, std::llround(inputFrames));
+  const qsizetype targetFrames = std::max<qsizetype>(1, std::llround(outputFrames));
   AudioCaptureSink sink;
-  sink.open(QIODevice::WriteOnly);
+  sink.openForCapture(selected, fmt);
+  QAudioSource source(selected, fmt);
+  // Allow for short stalls in GUI event delivery without losing microphone input.
+  source.setBufferSize(std::max<qsizetype>(source.bufferSize(), fmt.bytesForDuration(500000)));
   std::string runtimeErr;
   QEventLoop loop;
-  QTimer stopTimer;
-  stopTimer.setSingleShot(true);
-  QObject::connect(&stopTimer, &QTimer::timeout, &loop, [&]() {
-    source.stop();
-    loop.quit();
+  QElapsedTimer lastProgress;
+  QTimer monitor;
+  qsizetype received = 0;
+  qint64 nextUpdateMs = 0;
+  QObject::connect(&monitor, &QTimer::timeout, &loop, [&]() {
+    const qsizetype frames = sink.capturedBytes() / bytesPerFrame;
+    if (frames >= captureFrames) {
+      loop.quit();
+      return;
+    }
+    if (frames == received) {
+      if (lastProgress.elapsed() >= 5000) {
+        runtimeErr = received ? "Microphone stopped delivering audio." : "No audio received from microphone.";
+        loop.quit();
+      }
+      return;
+    }
+    received = frames;
+    lastProgress.restart();
+    const qint64 recordedMs = fmt.durationForFrames(frames) / 1000;
+    if (recordedMs >= nextUpdateMs) {
+      statusBar()->showMessage(QString("Recording… %1 / %2 ms").arg(recordedMs).arg(durationMs));
+      nextUpdateMs = recordedMs + 100;
+    }
   });
   QObject::connect(&source, &QAudioSource::stateChanged, &loop, [&](QAudio::State state) {
     if (state == QAudio::StoppedState && source.error() != QAudio::NoError) {
@@ -6109,43 +6216,32 @@ bool MainWindow::recordAudio(int deviceId,
       loop.quit();
     }
   });
+  statusBar()->showMessage("Starting microphone…");
   source.start(&sink);
-  if (source.state() == QAudio::StoppedState && source.error() != QAudio::NoError) {
-    err = "Failed to start audio capture.";
+  if (source.state() == QAudio::StoppedState) {
+    statusBar()->clearMessage();
+    err = runtimeErr.empty() ? "Failed to start audio capture." : runtimeErr;
     return false;
   }
 
-  stopTimer.start(std::max(1, static_cast<int>(std::llround(durationMs))));
+  // Count actual input frames. Device startup and buffering are outside the requested duration.
+  lastProgress.start();
+  monitor.start(10);
   loop.exec();
+  monitor.stop();
   source.stop();
+  statusBar()->clearMessage();
   if (!runtimeErr.empty()) {
     err = runtimeErr;
     return false;
   }
 
   const QByteArray rawData = sink.snapshot();
-
-  const int bytesPerFrame = bytesPerSample * captureChannels;
-  if (bytesPerFrame <= 0 || rawData.size() < bytesPerFrame) {
-    err = QString("No audio data was captured. device=%1 fs=%2 ch=%3 fmt=%4 state=%5 bytes=%6")
-              .arg(selected.description())
-              .arg(fmt.sampleRate())
-              .arg(fmt.channelCount())
-              .arg(static_cast<int>(fmt.sampleFormat()))
-              .arg(static_cast<int>(source.state()))
-              .arg(rawData.size())
-              .toStdString();
+  if (rawData.size() / bytesPerFrame < captureFrames) {
+    err = "Audio capture ended before the requested duration.";
     return false;
   }
-
-  const qsizetype totalFramesAvailable = rawData.size() / bytesPerFrame;
-  const qsizetype captureFrames = std::max<qsizetype>(
-      1,
-      std::min(totalFramesAvailable,
-               static_cast<qsizetype>(std::llround(durationMs * static_cast<double>(fmt.sampleRate()) / 1000.0))));
-  const qsizetype targetFrames = std::max<qsizetype>(
-      1,
-      static_cast<qsizetype>(std::llround(durationMs * static_cast<double>(sampleRate) / 1000.0)));
+  statusBar()->showMessage(QString("Recorded %1 ms").arg(durationMs), 2000);
   result.sample_rate = sampleRate;
   result.num_channels = channelCount;
   result.interleaved.reserve(static_cast<size_t>(targetFrames) * static_cast<size_t>(channelCount));
@@ -6247,24 +6343,8 @@ bool MainWindow::startAsyncRecordHandle(std::uint64_t handleId,
     }
   }
 
-  const QList<QAudioDevice> inputs = QMediaDevices::audioInputs();
-  if (inputs.isEmpty()) {
-    err = "No audio input devices are available.";
-    return false;
-  }
-
-  QAudioDevice selected = QMediaDevices::defaultAudioInput();
-  if (spec.device_id > 0) {
-    if (spec.device_id >= inputs.size()) {
-      err = "Requested audio input device is out of range.";
-      return false;
-    }
-    selected = inputs[spec.device_id];
-  } else if (selected.isNull()) {
-    selected = inputs.front();
-  }
+  const QAudioDevice selected = recordingInput(spec.device_id, err);
   if (selected.isNull()) {
-    err = "Failed to select an audio input device.";
     return false;
   }
 
@@ -6310,42 +6390,42 @@ bool MainWindow::startAsyncRecordHandle(std::uint64_t handleId,
   session.captureSampleFormat = static_cast<int>(fmt.sampleFormat());
   session.durationMs = spec.duration_ms;
   session.blockMs = spec.block_ms;
-  session.remainingDurationMs =
-      spec.duration_ms > 0.0 ? std::max(1, static_cast<int>(std::llround(spec.duration_ms))) : -1;
+  if (spec.duration_ms > 0.0) {
+    const double inputFrames = spec.duration_ms * fmt.sampleRate() / 1000.0;
+    const double outputFrames = spec.duration_ms * spec.sample_rate / 1000.0;
+    if (inputFrames >= std::numeric_limits<qsizetype>::max() / fmt.bytesPerFrame() ||
+        outputFrames > std::numeric_limits<unsigned int>::max()) {
+      err = "Requested recording is too long.";
+      return false;
+    }
+    session.inputLimit = std::max<qsizetype>(1, std::llround(inputFrames));
+    session.outputLimit = std::max<qsizetype>(1, std::llround(outputFrames));
+  }
   session.active = true;
   session.paused = false;
   session.source = new QAudioSource(selected, fmt, this);
   auto* sink = new AudioCaptureSink(this);
-  sink->open(QIODevice::WriteOnly);
+  sink->openForCapture(selected, fmt);
   session.sink = sink;
 
-  if (spec.duration_ms > 0.0) {
-    auto* stopTimer = new QTimer(this);
-    stopTimer->setSingleShot(true);
-    connect(stopTimer, &QTimer::timeout, this, [this, handleId]() {
-      auto it = recordingSessions_.find(handleId);
-      if (it != recordingSessions_.end()) {
-        it->second.stopDueToTimeout = true;
-      }
-      std::string ignored;
-      controlAsyncRecordHandle(handleId, auxRecordCommand::AUX_RECORD_STOP, ignored);
-    });
-    stopTimer->start(session.remainingDurationMs);
-    session.stopTimer = stopTimer;
-  }
-
+  session.source->setBufferSize(std::max<qsizetype>(session.source->bufferSize(), fmt.bytesForDuration(500000)));
+  statusBar()->showMessage("Starting microphone…");
   session.source->start(session.sink);
-  if (session.source->state() == QAudio::StoppedState && session.source->error() != QAudio::NoError) {
+  if (session.source->state() == QAudio::StoppedState) {
+    statusBar()->clearMessage();
     err = "Failed to start async audio capture.";
-    if (session.stopTimer) {
-      session.stopTimer->stop();
-      session.stopTimer->deleteLater();
-    }
     session.sink->deleteLater();
     session.source->deleteLater();
     return false;
   }
 
+  // Monitor input independently of the user-configurable callback poll interval.
+  session.captureMonitor = new QTimer(this);
+  connect(session.captureMonitor, &QTimer::timeout, this, [this, handleId]() {
+    monitorRecording(handleId);
+  });
+  session.lastProgress.start();
+  session.captureMonitor->start(10);
   recordingSessions_[handleId] = session;
   lastStartedAsyncRecordHandle_ = handleId;
   lastStartedAsyncRecordCallback_ = session.callbackName;
@@ -6363,6 +6443,93 @@ bool MainWindow::startAsyncRecordHandle(std::uint64_t handleId,
   return true;
 }
 
+void MainWindow::monitorRecording(std::uint64_t handleId) {
+  auto it = recordingSessions_.find(handleId);
+  if (it == recordingSessions_.end()) return;
+  RecordingSession& session = it->second;
+  if (session.paused || !session.source) return;
+
+  const qsizetype frames = session.sink->capturedBytes() / session.captureBytesPerSample / session.captureChannels;
+  if (session.inputLimit > 0 && frames >= session.inputLimit) {
+    std::string ignored;
+    controlAsyncRecordHandle(handleId, auxRecordCommand::AUX_RECORD_STOP, ignored);
+    return;
+  }
+  if (frames == session.observedFrames) {
+    if (session.source->state() == QAudio::StoppedState || session.lastProgress.elapsed() >= 5000) {
+      finishRecordingSession(handleId, false);
+      appendConsoleMessage("Recording stopped because the microphone stopped delivering audio.");
+      refreshVariables();
+    }
+    return;
+  }
+  session.lastProgress.restart();
+  const auto elapsedMs = [&](qsizetype count) {
+    return static_cast<qint64>(1000.0 * count / session.captureSampleRate);
+  };
+  const auto ms = elapsedMs(frames);
+  if (session.waitingForInput || ms / 100 != elapsedMs(session.observedFrames) / 100) {
+    session.waitingForInput = false;
+    statusBar()->showMessage(session.inputLimit
+        ? QString("Recording… %1 / %2 ms").arg(ms).arg(session.durationMs)
+        : QString("Recording… %1 ms").arg(ms));
+  }
+  session.observedFrames = frames;
+}
+
+void MainWindow::RecordingSession::stopCapture() {
+  if (captureMonitor) {
+    captureMonitor->stop();
+    captureMonitor->deleteLater();
+    captureMonitor = nullptr;
+  }
+  if (source) {
+    source->stop();
+    source->deleteLater();
+    source = nullptr;
+  }
+}
+
+void MainWindow::finishRecordingSession(std::uint64_t handleId, bool completed) {
+  auto it = recordingSessions_.find(handleId);
+  if (it == recordingSessions_.end()) {
+    return;
+  }
+  RecordingSession& session = it->second;
+  session.stopCapture();
+  if (session.sink) {
+    session.sink->close();
+    session.sink->deleteLater();
+  }
+  const double durRecMs =
+      1000.0 * static_cast<double>(session.outputFramesProduced) / static_cast<double>(std::max(1, session.sampleRate));
+  std::map<std::string, double> members{{"active", 0.0}, {"paused", 0.0}};
+  if (session.durationMs > 0.0) {
+    if (completed) {
+      members["durRec"] = session.durationMs;
+      members["durLeft"] = 0.0;
+      members["prog"] = 100.0;
+    } else {
+      members["durRec"] = durRecMs;
+      members["durLeft"] = std::max(0.0, session.durationMs - durRecMs);
+      members["prog"] = std::clamp(100.0 * durRecMs / session.durationMs, 0.0, 100.0);
+    }
+  } else {
+    members["durRec"] = durRecMs;
+    members["durLeft"] = 0.0;
+    members["prog"] = 0.0;
+  }
+  engine_.updateRuntimeHandleMembers(handleId, members);
+  recordingSessions_.erase(it);
+  if (recordingSessions_.empty()) {
+    if (completed) {
+      statusBar()->showMessage(QString("Recorded %1 ms").arg(members["durRec"]), 2000);
+    } else {
+      statusBar()->clearMessage();
+    }
+  }
+}
+
 bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
                                           auxRecordCommand command,
                                           std::string& err) {
@@ -6375,30 +6542,11 @@ bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
   RecordingSession& session = it->second;
   switch (command) {
     case auxRecordCommand::AUX_RECORD_STOP: {
-      const bool stopDueToTimeout = session.stopDueToTimeout;
-      session.stopDueToTimeout = false;
-      processRecordingSessions();
-      if (session.stopTimer) {
-        session.stopTimer->stop();
-        session.stopTimer->deleteLater();
-        session.stopTimer = nullptr;
-      }
-      if (session.source) {
-        session.source->stop();
-      }
-      processRecordingSessions();
-
-      if (stopDueToTimeout && session.durationMs > 0.0 && session.sampleRate > 0 && session.channelCount > 0) {
-        const qsizetype targetFrames = std::max<qsizetype>(
-            0, static_cast<qsizetype>(std::llround(session.durationMs * static_cast<double>(session.sampleRate) / 1000.0)));
-        if (session.outputFramesProduced < targetFrames) {
-          const qsizetype missingFrames = targetFrames - session.outputFramesProduced;
-          const qsizetype missingSamples = missingFrames * static_cast<qsizetype>(session.channelCount);
-          session.pendingConvertedInterleaved.insert(session.pendingConvertedInterleaved.end(),
-                                                     static_cast<size_t>(missingSamples),
-                                                     0.0);
-          session.outputFramesProduced = targetFrames;
-        }
+      // Freeze the sink before draining the last complete blocks.
+      session.stopCapture();
+      processRecordingSessions(&session);
+      if (recordingSessions_.find(handleId) == recordingSessions_.end()) {
+        return true;  // Callback failure already closed the session.
       }
 
       if (!session.pendingConvertedInterleaved.empty()) {
@@ -6419,6 +6567,8 @@ bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
         std::string output;
         if (!engine_.invokeRecordCallback(session.handleId, session.callbackName.toStdString(), payload, output)) {
           err = output.empty() ? "Error in recording callback during final flush." : output;
+          appendConsoleMessage(QString("Error in recording callback %1: %2")
+                                   .arg(session.callbackName, QString::fromStdString(err).trimmed()));
           break;
         }
         engine_.attachRecordCallbackOutputsToHandle(session.handleId, session.handleId);
@@ -6430,35 +6580,8 @@ bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
       }
       suppressWindowActivation_ = previousSuppressWindowActivation;
 
-      if (session.source) {
-        session.source->deleteLater();
-        session.source = nullptr;
-      }
-      if (session.sink) {
-        session.sink->close();
-        session.sink->deleteLater();
-        session.sink = nullptr;
-      }
-      const double durRecMs =
-          1000.0 * static_cast<double>(session.outputFramesProduced) / static_cast<double>(std::max(1, session.sampleRate));
-      std::map<std::string, double> members{{"active", 0.0}, {"paused", 0.0}};
-      if (session.durationMs > 0.0) {
-        if (stopDueToTimeout) {
-          members["durRec"] = session.durationMs;
-          members["durLeft"] = 0.0;
-          members["prog"] = 100.0;
-        } else {
-          members["durRec"] = durRecMs;
-          members["durLeft"] = std::max(0.0, session.durationMs - durRecMs);
-          members["prog"] = std::clamp(100.0 * durRecMs / session.durationMs, 0.0, 100.0);
-        }
-      } else {
-        members["durRec"] = durRecMs;
-        members["durLeft"] = 0.0;
-        members["prog"] = 0.0;
-      }
-      engine_.updateRuntimeHandleMembers(handleId, members);
-      recordingSessions_.erase(it);
+      const bool completed = session.outputLimit > 0 && session.outputFramesProduced == session.outputLimit;
+      finishRecordingSession(handleId, completed);
       refreshVariables();
       return true;
     }
@@ -6467,15 +6590,19 @@ bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
         err = "Recording session is not running.";
         return false;
       }
-      processRecordingSessions();
-      session.source->suspend();
-      if (session.stopTimer) {
-        const int remaining = session.stopTimer->remainingTime();
-        if (remaining > 0) {
-          session.remainingDurationMs = remaining;
-        }
-        session.stopTimer->stop();
+      processRecordingSessions(&session);
+      if (recordingSessions_.find(handleId) == recordingSessions_.end()) {
+        err = "Recording stopped after a callback error.";
+        return false;
       }
+      // A pause can arrive between the last input block and the monitor tick.
+      if (session.inputLimit && session.rawBytesConsumed / session.captureBytesPerSample /
+                                    session.captureChannels >= session.inputLimit) {
+        return controlAsyncRecordHandle(handleId, auxRecordCommand::AUX_RECORD_STOP, err);
+      }
+      session.source->suspend();
+      session.captureMonitor->stop();
+      statusBar()->showMessage("Recording paused");
       session.paused = true;
       engine_.updateRuntimeHandleMembers(handleId, {{"paused", 1.0}});
       refreshVariables();
@@ -6486,10 +6613,16 @@ bool MainWindow::controlAsyncRecordHandle(std::uint64_t handleId,
         err = "Recording session is not running.";
         return false;
       }
-      session.source->resume();
-      if (session.stopTimer && session.remainingDurationMs > 0) {
-        session.stopTimer->start(session.remainingDurationMs);
+      if (!session.paused) {
+        return true;
       }
+      // Buffered pre-pause audio must not trigger the recording indicator.
+      session.observedFrames = session.sink->prepareForResume() / session.captureBytesPerSample / session.captureChannels;
+      session.waitingForInput = true;
+      session.source->resume();
+      session.lastProgress.restart();
+      session.captureMonitor->start();
+      statusBar()->showMessage("Resuming microphone…");
       session.paused = false;
       engine_.updateRuntimeHandleMembers(handleId, {{"paused", 0.0}});
       refreshVariables();

@@ -30,6 +30,12 @@ AUXLAB2 is the Qt 6 workbench for AUX on macOS, Linux, and Windows. It embeds th
 
 Playback requires an audio output device. Recording requires an audio input device and microphone access where the operating system prompts for it.
 
+To list recording devices, enter `#audioinputs` on its own line at the `AUX>` prompt or open **Settings → Audio Input Devices**. The dialog updates when devices change. The command is specific to the auxlab2 console.
+
+Use the displayed ID as the first argument to `record()`. For example, `x = record(0, 1000, 1);` records one second of mono audio from the system default input. ID `0` follows the default. Check the other IDs again after connecting or disconnecting devices or changing the default input.
+
+For playback devices, enter `#audiooutputs` or open **Settings → Audio Output Devices**. The list updates in the dialog and marks the system default as ID `0`. Output IDs are for reference only. To route `play()` to another device, change the system default before starting playback. In `play(x, 2)`, the second argument tells AUX to play twice.
+
 ## Build and run
 
 Clone both repositories into the same parent directory. Keep the checkout named `aux_engine` next to `auxlab2` so CMake can build the engine from that sibling source tree.
