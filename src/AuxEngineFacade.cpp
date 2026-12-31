@@ -682,12 +682,13 @@ bool AuxEngineFacade::installGraphicsBackend(const auxGraphicsBackend& backend, 
   return true;
 }
 
-bool AuxEngineFacade::installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, auxPlaybackCallbackStartHook callbackStart, std::string& err) {
+bool AuxEngineFacade::installPlaybackBackend(const auxPlaybackBackend& backend, auxStreamStartHook startStream, auxPlaybackCallbackStartHook callbackStart,
+                                        auxPlaybackDeviceStartHook deviceStart, std::string& err) {
   if (!rootCtx_) {
     err = "AUX engine is not initialized.";
     return false;
   }
-  if (aux_install_playback_backend(rootCtx_, backend, startStream, callbackStart) != 0) {
+  if (aux_install_playback_backend(rootCtx_, backend, startStream, callbackStart, deviceStart) != 0) {
     err = "Failed to install playback backend.";
     return false;
   }

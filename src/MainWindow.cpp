@@ -160,7 +160,7 @@ QString audioDeviceList(QAudioDevice::Mode mode) {
                  : QStringLiteral("No audio output devices are available.");
   }
   QStringList lines{input ? QStringLiteral("Audio inputs for record(id, duration_ms, channels)")
-                          : QStringLiteral("Audio outputs (play() uses the system default)")};
+                          : QStringLiteral("Audio outputs for play(id, audio[, repeat])")};
   for (qsizetype i = 0; i < devices.size(); ++i) {
     QString line = QStringLiteral("%1  %2").arg(i).arg(devices[i].description());
     if (i == 0) {
@@ -1115,6 +1115,10 @@ int auxlab2StartCallback(void* owner, uint64_t id, AuxObj obj, const auxPlayback
   return static_cast<MainWindow*>(owner)->startPlaybackHandle(id, obj, 1, false, err, &spec);
 }
 
+int auxlab2StartDevicePlayback(void* owner, uint64_t id, AuxObj obj, int repeat, int deviceId, std::string& err) {
+  return static_cast<MainWindow*>(owner)->startPlaybackHandle(id, obj, repeat, false, err, nullptr, deviceId);
+}
+
 int auxlab2StartPlayback(void* userdata,
                          std::uint64_t handleId,
                          AuxObj obj,
@@ -1214,7 +1218,8 @@ MainWindow::MainWindow() : backendDispatcher_(std::make_unique<WindowBackendDisp
     playbackBackend.record_async_start = &WindowBackendHook<auxlab2StartAsyncRecord>::call;
     playbackBackend.record_async_control = &WindowBackendHook<auxlab2ControlAsyncRecord>::call;
     if (!engine_.installPlaybackBackend(playbackBackend, &WindowBackendHook<auxlab2StartStream>::call,
-                                        &WindowBackendHook<auxlab2StartCallback>::call, err)) {
+                                        &WindowBackendHook<auxlab2StartCallback>::call,
+                                        &WindowBackendHook<auxlab2StartDevicePlayback>::call, err)) {
       QMessageBox::warning(this, "AUX Playback", QString::fromStdString(err));
     }
   }
@@ -5615,10 +5620,25 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
                                      AuxObj obj,
                                      int repeatCount,
                                      bool reuseExistingHandle,
-                                     std::string& err, const auxPlaybackCallbackSpec* callback) {
+                                     std::string& err, const auxPlaybackCallbackSpec* callback,
+                                     int deviceId) {
   if (!obj || repeatCount < 1) {
     err = "play() requires an audio object and a positive repeat count.";
     return false;
+  }
+
+  QAudioDevice output;
+  if (!reuseExistingHandle) {
+    const auto outputs = audioDevices(QAudioDevice::Output);
+    if (outputs.isEmpty()) {
+      err = "No audio output devices are available.";
+      return false;
+    }
+    if (deviceId < 0 || deviceId >= outputs.size()) {
+      err = "Requested audio output device is out of range. Use #audiooutputs to list current IDs.";
+      return false;
+    }
+    output = outputs[deviceId];
   }
 
   const auto stream = aux_progressive_audio(obj);
@@ -5659,6 +5679,10 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
   }
   if (onePassFrames <= 0 || channelCount <= 0) {
     err = "play() received empty audio.";
+    return false;
+  }
+  if (onePassFrames > std::numeric_limits<int>::max() / repeatCount) {
+    err = "Playback duration exceeds the supported frame count.";
     return false;
   }
   const double onePassDurationMs = 1000.0 * onePassFrames / sampleRate;
@@ -5728,6 +5752,7 @@ bool MainWindow::startPlaybackHandle(std::uint64_t handleId,
   playbackSessions_.clear();
 
   PlaybackSession session;
+  session.output = output;
   session.handleId = handleId;
   session.sampleRate = sampleRate;
   session.channelCount = channelCount;
@@ -5897,7 +5922,7 @@ void MainWindow::openPlaybackSink(PlaybackSession& session) {
   fmt.setChannelCount(session.channelCount);
   fmt.setSampleFormat(QAudioFormat::Int16);
 
-  session.sink = new QAudioSink(fmt, this);
+  session.sink = new QAudioSink(session.output, fmt, this);
   connect(session.sink, &QAudioSink::stateChanged, this, [this](QAudio::State) {
     refreshPlaybackHandles();
   }, Qt::QueuedConnection);
@@ -6030,19 +6055,11 @@ bool MainWindow::controlPlaybackHandle(std::uint64_t handleId,
           err = "Invalid or inactive playback handle.";
           return false;
         }
-        QAudioFormat fmt;
-        fmt.setSampleRate(session.sampleRate);
-        fmt.setChannelCount(session.channelCount);
-        fmt.setSampleFormat(QAudioFormat::Int16);
         session.buffer = new QBuffer(this);
         static_cast<QBuffer*>(session.buffer)->setData(session.pcmData);
         session.buffer->open(QIODevice::ReadOnly);
         session.buffer->seek(session.pausedBytes);
-        session.sink = new QAudioSink(fmt, this);
-        connect(session.sink, &QAudioSink::stateChanged, this, [this](QAudio::State) {
-          refreshPlaybackHandles();
-        });
-        session.sink->start(session.buffer);
+        openPlaybackSink(session);
         session.paused = false;
         refreshVariables();
         return true;

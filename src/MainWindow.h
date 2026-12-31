@@ -3,6 +3,7 @@
 #include "AuxEngineFacade.h"
 #include "GraphicsManager.h"
 
+#include <QAudioDevice>
 #include <QAudioSink>
 #include <QBuffer>
 #include <QCloseEvent>
@@ -68,7 +69,7 @@ public:
   bool repaintGraphicsHandle(std::uint64_t handleId, std::string& err);
   bool startStreamPlayback(std::uint64_t handleId, const std::string& source, std::string& err);
   bool startPlaybackHandle(std::uint64_t handleId, AuxObj obj, int repeatCount, bool reuseExistingHandle, std::string& err,
-                           const auxPlaybackCallbackSpec* callback = nullptr);
+                           const auxPlaybackCallbackSpec* callback = nullptr, int deviceId = 0);
   bool controlPlaybackHandle(std::uint64_t handleId, auxPlaybackCommand command, std::string& err);
   bool startAsyncRecordHandle(std::uint64_t handleId, const auxAsyncRecordSpec& spec, std::string& err);
   bool controlAsyncRecordHandle(std::uint64_t handleId, auxRecordCommand command, std::string& err);
@@ -314,6 +315,7 @@ private:
   struct PlaybackSession {
     std::shared_ptr<PlaybackCallback> callback;
     std::uint64_t handleId = 0;
+    QAudioDevice output;
     QAudioSink* sink = nullptr;
     QIODevice* buffer = nullptr;
     QByteArray pcmData;

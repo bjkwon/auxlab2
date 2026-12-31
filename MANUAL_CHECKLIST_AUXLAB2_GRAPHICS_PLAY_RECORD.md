@@ -467,6 +467,8 @@ Expected:
 
 Run `#audiooutputs` and compare the IDs and names with **Settings → Audio Output Devices**. Check that ID `0` matches the system default. With the dialog open, change the system default and confirm the list refreshes. Run the command again and verify the lists agree. At low volume, check that `play(x, 2)` plays twice on the new default. Restore the original default. With no outputs, both views should report that explicitly.
 
+With a second output available, use its current ID for `d`. At low volume, verify that `h=play(d,mono)` plays once on that device and `h=play(d,mono,3)` plays three times. While active, run `h.pause()`, `h.play(mono)`, then `h.resume()`. Confirm the queued audio plays through the same device. Confirm an out-of-range ID produces an error without interrupting playback.
+
 ### 9.1 Start playback
 
 Run:

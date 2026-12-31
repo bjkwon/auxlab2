@@ -34,7 +34,7 @@ To list recording devices, enter `#audioinputs` on its own line at the `AUX>` pr
 
 Use the displayed ID as the first argument to `record()`. For example, `x = record(0, 1000, 1);` records one second of mono audio from the system default input. ID `0` follows the default. Check the other IDs again after connecting or disconnecting devices or changing the default input.
 
-For playback devices, enter `#audiooutputs` or open **Settings → Audio Output Devices**. The list updates in the dialog and marks the system default as ID `0`. Output IDs are for reference only. To route `play()` to another device, change the system default before starting playback. In `play(x, 2)`, the second argument tells AUX to play twice.
+For playback devices, enter `#audiooutputs` or open **Settings → Audio Output Devices**. The list updates in the dialog and marks the system default as ID `0`. Use `play(2, x)` to play once on output 2 or `play(2, x, 3)` to play three times there. Check IDs again after changing devices. In `play(x, 2)` and `x.play(2)`, the number still means two plays on the default output. An active handle keeps its selected output when you queue compatible audio with `h.play(y)` or resume with `h.resume()`.
 
 ## Build and run
 
