@@ -1,3 +1,25 @@
+## Unreleased
+
+Changes since auxlab2 1.0.0 · Requires the aux_engine device selection changes in `5c5ce67`
+
+### 2026-12-30 · Audio devices and playback
+
+- **Find device IDs.** Enter `#audioinputs` or `#audiooutputs` on its own line at the auxlab2 `AUX>` prompt. The same lists appear under **Settings → Audio Input Devices** and **Settings → Audio Output Devices**. The dialogs refresh when devices change. The console commands print a snapshot and are local to auxlab2.
+- **Choose an output.** If output 2 is listed, `h = play(2, x)` plays once there and `h = play(2, x, 3)` plays three times. Both `play(x, 2)` and `x.play(2)` still play twice on the default output. An out-of-range ID leaves the current playback running.
+- **Keep the selected output.** On an active buffered session, `h.play(y)` queues compatible audio on the same output. Use `h.resume()` after pausing. A bare `h.play()` remains invalid. For audio objects, `x.play` and `x.play()` now work inside UDFs as well as in the console.
+- **Recording.** Capture duration now follows recorded frames. The final partial block is retained, and warm-up on the built-in Mac microphone is excluded from the requested duration at start and resume. Failed recording callbacks close the session without retrying.
+
+#### Implementation and verification
+
+- `MainWindow::runBuiltinShellCommand` handles both queries before launching a shell. The dialogs and console share `audioDeviceList()`. Recording and playback use the same `audioDevices(mode)` mapping. Input and output IDs are separate. Each list swaps the default into slot 0 so the first device remains reachable. Recheck IDs after changing hardware or defaults.
+- `AuxEngineFacade` installs the optional device-start hook. `PlaybackSession` stores the resolved `QAudioDevice` so `openPlaybackSink()` can reuse it on resume without looking up a potentially reassigned ID. Graph and workspace playback still use the default output.
+- See [playback and recording checks](MANUAL_CHECKLIST_AUXLAB2_GRAPHICS_PLAY_RECORD.md), sections 9–11. Device listing and recording changes landed in `4e4238b`, followed by output routing in `eaf4876`.
+
+### 2026-12-24–26 · Playback callbacks and graphs
+
+- `play(x, interval_ms, "callback_name"[, user])` delivers buffered playback updates based on frames processed by the output device. The [live waveform and spectrum example](examples/playback/README.md) clears its moving selection on natural completion and leaves the final detail plots visible. See the [callback implementation notes](PLAYBACK_CALLBACK_NOTES.md).
+- F4 uses the same selection or visible range as graph playback with Space. The [echo cancellation examples](examples/aec/README.md) now use NLMS notation.
+
 ## 1.0.0
 
 2026-11-23 · aux_engine 2.7.0
